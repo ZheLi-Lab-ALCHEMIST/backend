@@ -1257,18 +1257,17 @@ async def pm_original_folder_routes(tmp_path, user_manager, monkeypatch):
     from ALCHEM_project_manager.adapters.comfyui_userdata_hook import (
         ComfyUIUserdataHookAdapter,
     )
+    from ALCHEM_project_manager.core.metadata_manager import MetadataManager
     from ALCHEM_project_manager.core.project_manager import ProjectManager
     from ALCHEM_project_manager.core.workflow_engine import WorkflowEngine
 
     defaults = tmp_path / "defaults.json"
     defaults.write_text('{"ui":{"theme":"light"}}\n', encoding="utf-8")
-    manager = ProjectManager(
-        defaults_path=defaults,
-        metadata_registry_root=tmp_path / "registry",
-    )
+    metadata_owner = MetadataManager()
+    manager = ProjectManager(defaults_path=defaults, metadata_manager=metadata_owner)
     target_root = Path(manager.create_project("target-project", tmp_path)["project_path"])
-    manager.open_project(target_root, emit_event=False)
     engine = WorkflowEngine(project_manager=manager)
+    manager.open_project(target_root, emit_event=False)
     target_instance_id = manager.get_context_snapshot()["project_instance_id"]
     lifecycle = engine.publish_active_workflow_lifecycle({
         "project_instance_id": target_instance_id,
@@ -1302,8 +1301,9 @@ async def pm_original_folder_routes(tmp_path, user_manager, monkeypatch):
     stale_root = Path(
         manager.create_project("unrelated-stale-project", tmp_path)["project_path"]
     )
-    stale_instance_id = manager.metadata_manager.ensure_metadata(stale_root)["project_instance_id"]
-    (stale_root / ".alchem" / "metadata.json").unlink()
+    stale_instance_id = metadata_owner.get_metadata(stale_root)["project_instance_id"]
+    assert stale_instance_id != target_instance_id
+    metadata_owner.metadata_path(stale_root).unlink()
 
     adapter = ComfyUIUserdataHookAdapter()
     adapter.bind_workflow_mutation_transaction_provider(user_manager, engine)
