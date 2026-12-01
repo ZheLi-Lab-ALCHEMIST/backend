@@ -19,6 +19,7 @@ from comfy_execution.caching import (
     BasicCache,
     CacheKeySetID,
     CacheKeySetInputSignature,
+    CacheSignatureFinalizer,
     NullCache,
     HierarchicalCache,
     LRUCache,
@@ -53,11 +54,10 @@ class ExecutionResult(Enum):
 class DuplicateNodeError(Exception):
     pass
 
-class IsChangedCache:
+class IsChangedCache(CacheSignatureFinalizer):
     def __init__(self, prompt_id: str, dynprompt: DynamicPrompt, outputs_cache: BasicCache):
+        super().__init__(dynprompt, outputs_cache, _current_prompt_node_id)
         self.prompt_id = prompt_id
-        self.dynprompt = dynprompt
-        self.outputs_cache = outputs_cache
         self.is_changed = {}
 
     async def get(self, node_id):

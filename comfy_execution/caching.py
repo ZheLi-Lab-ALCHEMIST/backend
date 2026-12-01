@@ -1,4 +1,5 @@
 import itertools
+import logging
 from typing import Sequence, Mapping, Dict
 from comfy_execution.graph import DynamicPrompt
 from abc import ABC, abstractmethod
@@ -58,6 +59,39 @@ def to_hashable(obj):
         # TODO - Support other objects like tensors?
         return Unhashable()
 
+class CacheSignatureFinalizer:
+    """Share settled node signatures across a prompt's output and UI keys."""
+
+    def __init__(self, dynprompt, outputs_cache, node_context):
+        self.dynprompt = dynprompt
+        self.outputs_cache = outputs_cache
+        self._node_context = node_context
+        self.cache_signatures = {}
+
+    def _cache_signature_hook(self, node_id):
+        if not self.dynprompt.has_node(node_id):
+            return None
+        class_type = self.dynprompt.get_node(node_id)["class_type"]
+        return getattr(nodes.NODE_CLASS_MAPPINGS[class_type], "FINALIZE_CACHE_SIGNATURE", None)
+
+    def needs_cache_signature(self, node_id):
+        return node_id not in self.cache_signatures and self._cache_signature_hook(node_id) is not None
+
+    def append_cache_signature(self, node_id, signature):
+        if node_id in self.cache_signatures:
+            signature.append(self.cache_signatures[node_id])
+
+    def finalize_cache_signature(self, node_id, has_output):
+        token = self._node_context.set(node_id)
+        try:
+            self.cache_signatures[node_id] = self._cache_signature_hook(node_id)(has_output)
+        except Exception as error:
+            logging.warning("Cache signature qualification failed for node %s: %s", node_id, error)
+            # As with IS_CHANGED failure, each prompt gets a distinct cold key.
+            self.cache_signatures[node_id] = float("NaN")
+        finally:
+            self._node_context.reset(token)
+
 class CacheKeySetID(CacheKeySet):
     def __init__(self, dynprompt, node_ids, is_changed_cache):
         super().__init__(dynprompt, node_ids, is_changed_cache)
@@ -97,7 +131,18 @@ class CacheKeySetInputSignature(CacheKeySet):
         ancestors, order_mapping = self.get_ordered_ancestry(dynprompt, node_id)
         signature.append(await self.get_immediate_node_signature(dynprompt, node_id, order_mapping))
         for ancestor_id in ancestors:
-            signature.append(await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping))
+            if self.is_changed_cache.needs_cache_signature(ancestor_id):
+                await self.get_node_signature(dynprompt, ancestor_id)
+            immediate = await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping)
+            self.is_changed_cache.append_cache_signature(ancestor_id, immediate)
+            signature.append(immediate)
+        if self.is_changed_cache.needs_cache_signature(node_id):
+            def has_output(fragment):
+                candidate = [[*signature[0], fragment], *signature[1:]]
+                return self.is_changed_cache.outputs_cache.contains_signature(node_id, to_hashable(candidate))
+
+            self.is_changed_cache.finalize_cache_signature(node_id, has_output)
+        self.is_changed_cache.append_cache_signature(node_id, signature[0])
         return to_hashable(signature)
 
     async def get_immediate_node_signature(self, dynprompt, node_id, ancestor_order_mapping):
@@ -193,6 +238,10 @@ class BasicCache:
         cache_key = self.cache_key_set.get_data_key(node_id)
         self.cache[cache_key] = value
 
+    def contains_signature(self, node_id, key):
+        """Probe the actual output key without recording a cache use."""
+        return key in self.cache
+
     def _get_immediate(self, node_id):
         if not self.initialized:
             return None
@@ -255,6 +304,10 @@ class HierarchicalCache(BasicCache):
             return None
         return cache._get_immediate(node_id)
 
+    def contains_signature(self, node_id, key):
+        cache = self._get_cache_for(node_id)
+        return cache is not None and BasicCache.contains_signature(cache, node_id, key)
+
     def set(self, node_id, value):
         cache = self._get_cache_for(node_id)
         assert cache is not None
@@ -278,6 +331,9 @@ class NullCache:
 
     def get(self, node_id):
         return None
+
+    def contains_signature(self, node_id, key):
+        return False
 
     def set(self, node_id, value):
         pass
