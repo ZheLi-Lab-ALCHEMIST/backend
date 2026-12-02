@@ -23,6 +23,6 @@
   "comfy_extras/nodes_wan.py": 1313,
   "execution.py": 1350,
   "nodes.py": 2421,
-  "server.py": 1670,
+  "server.py": 1669,
   "tests-unit/prompt_server_test/user_manager_test.py": 1824
 }

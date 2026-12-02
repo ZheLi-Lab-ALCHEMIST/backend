@@ -102,6 +102,46 @@ async def test_ordinary_prompt_keeps_native_hook_exception_behavior(monkeypatch)
     assert instance.prompt_queue.admitted == []
 
 
+@pytest.mark.parametrize("class_type", ["OrdinaryNode", "FileInputNode"])
+async def test_read_only_workspace_refuses_prompt_before_admission_or_validation(class_type, monkeypatch):
+    provider = FakeProvider()
+    instance = make_server(provider)
+    instance.prompt_workspace_read_only = lambda: True
+
+    async def unexpected(*_args):
+        pytest.fail("Read-only prompt entered admission or validation")
+
+    monkeypatch.setattr(provider, "consume", unexpected)
+    monkeypatch.setattr(server.execution, "validate_prompt", unexpected)
+    response = await instance._post_prompt(FakeRequest(prompt_payload(class_type)))
+
+    assert response.status == 409
+    assert json.loads(response.text)["error"]["type"] == "job_workspace_read_only"
+    assert instance.number == 1
+    assert not instance.prompt_queue.ordinary and not instance.prompt_queue.admitted
+
+
+async def test_workspace_that_became_read_only_refuses_before_queue_commit(monkeypatch):
+    provider = FakeProvider()
+    instance = make_server(provider)
+    read_only = False
+    instance.prompt_workspace_read_only = lambda: read_only
+
+    async def switch_during_validation(*args):
+        nonlocal read_only
+        read_only = True
+        return await valid_prompt(*args)
+
+    monkeypatch.setattr(server.execution, "validate_prompt", switch_during_validation)
+    payload = prompt_payload("FileInputNode", prompt_admission_id="admission-a")
+    response = await instance._post_prompt(FakeRequest(payload))
+
+    assert response.status == 409
+    assert json.loads(response.text)["error"]["type"] == "job_workspace_read_only"
+    assert not instance.prompt_queue.ordinary and not instance.prompt_queue.admitted
+    assert len(provider.terminal) == 1
+
+
 async def test_raw_workbench_requires_admission_before_hooks(monkeypatch):
     provider = FakeProvider()
     instance = make_server(provider)

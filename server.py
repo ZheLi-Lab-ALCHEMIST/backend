@@ -24,7 +24,6 @@ from io import BytesIO
 import aiohttp
 from aiohttp import web
 import logging
-from dataclasses import dataclass
 
 import mimetypes
 from comfy.cli_args import args
@@ -41,6 +40,7 @@ from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+from api_server.prompt_submission import PromptSubmitContext
 from api_server.routes.internal.internal_routes import InternalRoutes
 from protocol import BinaryEventTypes
 
@@ -61,18 +61,6 @@ def _reject_duplicate_socket_json_members(pairs):
         value[key] = item
     return value
 
-
-@dataclass
-class PromptSubmitContext:
-    request: web.Request
-    original_json: Dict[str, Any]
-    prompt: Dict[str, Any]
-    prompt_id: str
-    number: float
-    outputs_to_execute: Optional[List[str]]
-    extra_data: Dict[str, Any]
-    client_id: Optional[str]
-    partial_execution_targets: Optional[List[str]]
 
 # Import cache control middleware
 from middleware.cache_middleware import cache_control
@@ -198,6 +186,7 @@ def create_origin_only_middleware():
     return origin_only_middleware
 
 class PromptServer():
+    prompt_workspace_read_only: Callable[[], bool] | None = None
     def __init__(self, loop):
         PromptServer.instance = self
 
@@ -1217,6 +1206,12 @@ class PromptServer():
         }
         return web.json_response({"error": error, "node_errors": {}}, status=status)
 
+    def _read_only_prompt_response(self):
+        if self.prompt_workspace_read_only and self.prompt_workspace_read_only():
+            return self._prompt_submission_error(
+                "job_workspace_read_only", "This Job Workspace is read-only.", status=409,
+            )
+
     async def _consume_prompt_admission(self, raw_json):
         provider = self.prompt_admission_provider
         has_admission = (
@@ -1260,6 +1255,8 @@ class PromptServer():
         queue_committed = False
         provider = self.prompt_admission_provider
         try:
+            if (refusal := self._read_only_prompt_response()) is not None:
+                return refusal
             raw_json = await request.json()
             if not isinstance(raw_json, dict):
                 return self._prompt_submission_error("no_prompt", "No prompt provided")
@@ -1359,10 +1356,12 @@ class PromptServer():
                 copy.deepcopy(context.extra_data),
                 final_valid[2],
             )
+            sidecar = await provider.build_sidecar(lease, final_json) if lease is not None else None
+            if (refusal := self._read_only_prompt_response()) is not None:
+                return refusal
             if lease is None:
                 self.prompt_queue.put(item)
             else:
-                sidecar = await provider.build_sidecar(lease, final_json)
                 self.prompt_queue.put_with_workbench_sidecar(item, sidecar)
             queue_committed = True
             return web.json_response(
