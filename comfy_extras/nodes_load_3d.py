@@ -1,6 +1,5 @@
 import nodes
 import folder_paths
-import os
 
 from comfy.comfy_types import IO
 from comfy_api.input_impl import VideoFromFile
@@ -14,12 +13,8 @@ def normalize_path(path):
 class Load3D():
     @classmethod
     def INPUT_TYPES(s):
-        input_dir = os.path.join(folder_paths.get_input_directory(), "3d")
-
-        os.makedirs(input_dir, exist_ok=True)
-
-        input_path = Path(input_dir)
         base_path = Path(folder_paths.get_input_directory())
+        input_path = base_path / "3d"
 
         files = [
             normalize_path(str(file_path.relative_to(base_path)))
@@ -66,12 +61,8 @@ class Load3D():
 class Load3DAnimation():
     @classmethod
     def INPUT_TYPES(s):
-        input_dir = os.path.join(folder_paths.get_input_directory(), "3d")
-
-        os.makedirs(input_dir, exist_ok=True)
-
-        input_path = Path(input_dir)
         base_path = Path(folder_paths.get_input_directory())
+        input_path = base_path / "3d"
 
         files = [
             normalize_path(str(file_path.relative_to(base_path)))
