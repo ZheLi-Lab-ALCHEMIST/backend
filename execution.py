@@ -1,14 +1,11 @@
-import copy
-import heapq
 import inspect
 import logging
 import sys
-import threading
 import time
 import traceback
 from contextvars import ContextVar
 from enum import Enum
-from typing import List, Literal, NamedTuple, Optional, Union
+from typing import Union
 import asyncio
 
 import torch
@@ -34,6 +31,7 @@ from comfy_execution.graph_utils import GraphBuilder, is_link
 from comfy_execution.validation import validate_node_input
 from comfy_execution.progress import get_progress_state, reset_progress_state, add_progress_handler, WebUIProgressHandler
 from comfy_execution.utils import CurrentNodeContext
+from comfy_execution.prompt_queue import PromptQueue as PromptQueue
 from comfy_api.internal import _ComfyNodeInternal, _NodeOutputInternal, first_real_override, is_class, make_locked_method_func
 from comfy_api.latest import io
 
@@ -142,8 +140,6 @@ class CacheSet:
             "ui": self.ui.recursive_debug_dump(),
         }
         return result
-
-SENSITIVE_EXTRA_DATA_KEYS = ("auth_token_comfy_org", "api_key_comfy_org")
 
 def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=None, extra_data={}):
     is_v3 = issubclass(class_def, _ComfyNodeInternal)
@@ -777,6 +773,20 @@ class PromptExecutor:
                 "outputs": ui_outputs,
                 "meta": meta_outputs,
             }
+            node_statuses = dict.fromkeys(map(str, prompt), "not_executed")
+            node_statuses.update(dict.fromkeys(map(str, cached_nodes), "cached"))
+            node_statuses.update(dict.fromkeys(map(str, executed), "succeeded"))
+            for event, data in self.status_messages:
+                if event in {"execution_error", "execution_interrupted"}:
+                    node_statuses[str(data["node_id"])] = "failed" if event == "execution_error" else "cancelled"
+            self.history_result["execution_node_statuses"] = node_statuses
+            self.history_result["execution_files"] = [
+                {"nodeId": node, "filename": file["filename"], "subfolder": file.get("subfolder", ""), "type": file["type"]}
+                for node in sorted(executed) for key, items in ui_outputs.get(node, {}).items()
+                if key != "workbench_results" and isinstance(items, list)
+                for file in items if isinstance(file, dict) and isinstance(file.get("filename"), str)
+                and file.get("type") in ("output", "temp") and isinstance(file.get("subfolder", ""), str)
+            ]
             if sidecar is not None:
                 workflow = sidecar.context["workflow"]
                 self.history_result["workbench_execution"] = {
@@ -1139,212 +1149,3 @@ async def validate_prompt(prompt_id, prompt, partial_execution_list: Union[list[
         return (False, error, list(good_outputs), node_errors)
 
     return (True, None, list(good_outputs), node_errors)
-
-MAXIMUM_HISTORY_SIZE = 10000
-
-class PromptQueue:
-    def __init__(self, server):
-        self.server = server
-        self.mutex = threading.RLock()
-        self.not_empty = threading.Condition(self.mutex)
-        self.task_counter = 0
-        self.queue = []
-        self.currently_running = {}
-        self.workbench_sidecars = {}
-        self.history = {}
-        self.flags = {}
-
-    def put(self, item):
-        with self.mutex:
-            heapq.heappush(self.queue, item)
-            self.server.queue_updated()
-            self.not_empty.notify()
-
-    def put_with_workbench_sidecar(self, item, sidecar):
-        prompt_id = item[1]
-        with self.mutex:
-            if prompt_id in self.workbench_sidecars:
-                raise RuntimeError("Workbench prompt sidecar already exists")
-            self.workbench_sidecars[prompt_id] = sidecar
-            inserted = False
-            try:
-                heapq.heappush(self.queue, item)
-                inserted = True
-                sidecar.queue_committed()
-                self.server.queue_updated()
-                self.not_empty.notify()
-            except Exception:
-                if inserted:
-                    for index, queued_item in enumerate(self.queue):
-                        if queued_item is item:
-                            self.queue.pop(index)
-                            heapq.heapify(self.queue)
-                            break
-                self.workbench_sidecars.pop(prompt_id, None)
-                sidecar.terminalize("queue_insertion_rollback")
-                raise
-
-    def get(self, timeout=None):
-        with self.not_empty:
-            while len(self.queue) == 0:
-                self.not_empty.wait(timeout=timeout)
-                if timeout is not None and len(self.queue) == 0:
-                    return None
-            item = heapq.heappop(self.queue)
-            sidecar = self.workbench_sidecars.get(item[1])
-            if sidecar is not None:
-                try:
-                    sidecar.mark_running()
-                except Exception:
-                    heapq.heappush(self.queue, item)
-                    raise
-            i = self.task_counter
-            self.currently_running[i] = copy.deepcopy(item)
-            self.task_counter += 1
-            self.server.queue_updated()
-            return (item, i)
-
-    class ExecutionStatus(NamedTuple):
-        status_str: Literal['success', 'error']
-        completed: bool
-        messages: List[str]
-
-    def task_done(self, item_id, history_result,
-                  status: Optional['PromptQueue.ExecutionStatus']):
-        with self.mutex:
-            prompt = self.currently_running.pop(item_id)
-            sidecar = self.workbench_sidecars.pop(prompt[1], None)
-            try:
-                if len(self.history) > MAXIMUM_HISTORY_SIZE:
-                    self.history.pop(next(iter(self.history)))
-
-                status_dict: Optional[dict] = None
-                if status is not None:
-                    status_dict = copy.deepcopy(status._asdict())
-
-                # Remove sensitive data from extra_data before storing in history
-                for sensitive_val in SENSITIVE_EXTRA_DATA_KEYS:
-                    if sensitive_val in prompt[3]:
-                        prompt[3].pop(sensitive_val)
-
-                self.history[prompt[1]] = {
-                    "prompt": prompt,
-                    "outputs": {},
-                    'status': status_dict,
-                }
-                self.history[prompt[1]].update(history_result)
-                self.server.queue_updated()
-            finally:
-                if sidecar is not None:
-                    reason = "execution_success" if status and status.completed else "execution_fault"
-                    sidecar.terminalize(reason)
-
-    # Note: slow
-    def get_current_queue(self):
-        with self.mutex:
-            out = []
-            for x in self.currently_running.values():
-                out += [x]
-            return (out, copy.deepcopy(self.queue))
-
-    # read-safe as long as queue items are immutable
-    def get_current_queue_volatile(self):
-        with self.mutex:
-            running = [x for x in self.currently_running.values()]
-            queued = copy.copy(self.queue)
-            return (running, queued)
-
-    def get_tasks_remaining(self):
-        with self.mutex:
-            return len(self.queue) + len(self.currently_running)
-
-    def wipe_queue(self):
-        with self.mutex:
-            queued = self.queue
-            self.queue = []
-            for item in queued:
-                sidecar = self.workbench_sidecars.pop(item[1], None)
-                if sidecar is not None:
-                    sidecar.terminalize("queue_wiped")
-            self.server.queue_updated()
-
-    def delete_queue_item(self, function):
-        with self.mutex:
-            for x in range(len(self.queue)):
-                if function(self.queue[x]):
-                    item = self.queue.pop(x)
-                    heapq.heapify(self.queue)
-                    sidecar = self.workbench_sidecars.pop(item[1], None)
-                    if sidecar is not None:
-                        sidecar.terminalize("queue_deleted")
-                    self.server.queue_updated()
-                    return True
-        return False
-
-    def interrupt_running(self, prompt_id, interrupt_callback):
-        with self.mutex:
-            affected = [
-                item for item in self.currently_running.values()
-                if prompt_id is None or item[1] == prompt_id
-            ]
-            if prompt_id is not None and not affected:
-                return False
-            for item in affected:
-                sidecar = self.workbench_sidecars.get(item[1])
-                if sidecar is not None:
-                    sidecar.mark_cancelled()
-            interrupt_callback()
-            return True
-
-    def get_workbench_sidecar(self, prompt_id):
-        with self.mutex:
-            return self.workbench_sidecars.get(prompt_id)
-
-    def get_history(self, prompt_id=None, max_items=None, offset=-1, map_function=None):
-        with self.mutex:
-            if prompt_id is None:
-                out = {}
-                i = 0
-                if offset < 0 and max_items is not None:
-                    offset = len(self.history) - max_items
-                for k in self.history:
-                    if i >= offset:
-                        p = self.history[k]
-                        if map_function is not None:
-                            p = map_function(p)
-                        out[k] = p
-                        if max_items is not None and len(out) >= max_items:
-                            break
-                    i += 1
-                return out
-            elif prompt_id in self.history:
-                p = self.history[prompt_id]
-                if map_function is None:
-                    p = copy.deepcopy(p)
-                else:
-                    p = map_function(p)
-                return {prompt_id: p}
-            else:
-                return {}
-
-    def wipe_history(self):
-        with self.mutex:
-            self.history = {}
-
-    def delete_history_item(self, id_to_delete):
-        with self.mutex:
-            self.history.pop(id_to_delete, None)
-
-    def set_flag(self, name, data):
-        with self.mutex:
-            self.flags[name] = data
-            self.not_empty.notify()
-
-    def get_flags(self, reset=True):
-        with self.mutex:
-            if reset:
-                ret = self.flags
-                self.flags = {}
-                return ret
-            else:
-                return self.flags.copy()

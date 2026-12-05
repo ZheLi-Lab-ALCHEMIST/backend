@@ -21,7 +21,7 @@
   "comfy_api_nodes/nodes_openai.py": 1002,
   "comfy_api_nodes/nodes_recraft.py": 1152,
   "comfy_extras/nodes_wan.py": 1313,
-  "execution.py": 1350,
+  "execution.py": 1151,
   "nodes.py": 2421,
   "server.py": 1669,
   "tests-unit/prompt_server_test/user_manager_test.py": 1824

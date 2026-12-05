@@ -12,6 +12,13 @@ class FakeServer:
 class FakeSidecar:
     def __init__(self):
         self.events = []
+        self.context = {
+            "workflow": {
+                "project_instance_id": "project-instance",
+                "context_revision": 1,
+                "workflow_id": "workflow",
+            },
+        }
 
     def queue_committed(self):
         self.events.append("queued")
