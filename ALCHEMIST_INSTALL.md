@@ -286,6 +286,14 @@ conda activate comfyui
 python main.py --front-end-root ./frontend-new/dist/
 ```
 
+只装载 Workbench 所需的内建节点时，在启动命令前设置：
+
+```bash
+ALCHEM_MODE=workbench python main.py --front-end-root ./frontend-new/dist/
+```
+
+此模式保留已安装的科学插件、图像读写与预览、基础值、字符串和通用预览节点。Reroute、Note、Primitive 等画布节点沿用原有注册。生图模型、采样、潜空间节点及内建外部 API 节点不进入运行目录。取消设置 `ALCHEM_MODE` 后重启，恢复 ComfyUI 的常规装载。
+
 常用启动参数：
 
 ```bash
