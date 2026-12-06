@@ -59,6 +59,8 @@ class PromptQueue:
             "client_id": item[3].get("client_id"),
             "execution_node_statuses": dict.fromkeys(map(str, item[2]), "not_executed"),
         }
+        if "alchem_agent_dispatch" in item[3]:
+            result["alchem_agent_dispatch"] = item[3]["alchem_agent_dispatch"]
         if workflow is not None:
             result["workbench_execution"] = {key: workflow[key] for key in
                                              ("project_instance_id", "context_revision", "workflow_id")}
